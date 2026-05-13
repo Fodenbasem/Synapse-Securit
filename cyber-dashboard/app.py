@@ -312,7 +312,8 @@ def _make_gauge(value: float, is_spam: bool) -> go.Figure:
             "axis": {"range": [0, 100], "tickfont": {"color": "#8899aa"}},
             "bar": {"color": color, "thickness": 0.25},
             "bgcolor": "#020c1b",
-            "bordercolor": "#00ffcc33",
+            "bordercolor": "rgba(0,255,204,0.2)",
+            "borderwidth": 1,
             "steps": [
                 {"range": [0, 35],  "color": "#013a20"},
                 {"range": [35, 65], "color": "#3a2800"},
@@ -987,7 +988,8 @@ def _run_virustotal_full(sha256: str, api_key: str, filename: str, size: int, lo
             "axis": {"range": [0, 100], "tickfont": {"color": "#8899aa"}},
             "bar": {"color": "#ff4444" if pct > 10 else ("#ffcc00" if pct > 0 else "#00ffcc")},
             "bgcolor": "#020c1b",
-            "bordercolor": "#00ffcc33",
+            "bordercolor": "rgba(0,255,204,0.2)",
+            "borderwidth": 1,
             "steps": [
                 {"range": [0, 10],  "color": "#013a20"},
                 {"range": [10, 30], "color": "#3a2800"},
@@ -1067,6 +1069,265 @@ def _run_virustotal_full(sha256: str, api_key: str, filename: str, size: int, lo
     }
 
 
+# ─────────────────────────────────────────────
+#  PAGE 4 – URL INTEL SCANNER
+# ─────────────────────────────────────────────
+def render_url_intel():
+    st.markdown("## 🌐 URL INTEL — Link Threat Scanner")
+    st.caption("Paste any URL to scan it against VirusTotal's network of 70+ security engines.")
+
+    vt_ready = bool(VT_API_KEY)
+    if vt_ready:
+        st.markdown(
+            '<span style="background:#013a20;color:#00ffcc;border-radius:6px;padding:3px 10px;'
+            'font-size:0.75rem;font-family:monospace;">🟢 VIRUSTOTAL ENGINE READY</span>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<span style="background:#3a2800;color:#ffcc00;border-radius:6px;padding:3px 10px;'
+            'font-size:0.75rem;font-family:monospace;">🟡 VIRUSTOTAL KEY NOT SET</span>',
+            unsafe_allow_html=True,
+        )
+        st.caption("Set the `VIRUSTOTAL_API_KEY` secret to enable live URL scanning.")
+
+    st.divider()
+
+    url_input = st.text_input(
+        "Target URL",
+        placeholder="https://example.com  or  http://suspicious-site.xyz/payload",
+    )
+
+    active_key = VT_API_KEY
+    if not active_key:
+        active_key = st.text_input(
+            "VirusTotal API Key (override)",
+            type="password",
+            placeholder="Paste key to scan without a stored secret",
+        )
+
+    scan_btn = st.button(
+        "🔍  SCAN LINK", use_container_width=True, type="primary",
+        disabled=not (url_input.strip() and active_key),
+    )
+
+    if scan_btn and url_input.strip() and active_key:
+        _run_url_scan(url_input.strip(), active_key)
+
+
+def _normalise_url(raw: str) -> str:
+    raw = raw.strip()
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        raw = "https://" + raw
+    return raw
+
+
+def _run_url_scan(raw_url: str, api_key: str):
+    import base64
+
+    url = _normalise_url(raw_url)
+    st.markdown(f"**Scanning:** `{url}`")
+
+    # VirusTotal expects a URL-safe base64 encoded URL (no padding "=")
+    url_id = base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    endpoint = f"https://www.virustotal.com/api/v3/urls/{url_id}"
+    headers  = {"x-apikey": api_key}
+
+    with st.spinner("🔍  Querying VirusTotal URL intelligence network…"):
+        # Step 1 — try GET (cached result)
+        try:
+            resp = requests.get(endpoint, headers=headers, timeout=20)
+        except requests.exceptions.Timeout:
+            st.error("Request timed out.")
+            return
+        except Exception as e:
+            st.error(f"Network error: {e}")
+            return
+
+        # Step 2 — if 404, submit the URL for fresh analysis then poll
+        if resp.status_code == 404:
+            try:
+                post_resp = requests.post(
+                    "https://www.virustotal.com/api/v3/urls",
+                    headers=headers,
+                    data={"url": url},
+                    timeout=20,
+                )
+                if post_resp.status_code not in (200, 201):
+                    st.error(f"Submission failed ({post_resp.status_code}): {post_resp.text[:200]}")
+                    return
+                import time
+                time.sleep(4)          # give VT time to analyse
+                resp = requests.get(endpoint, headers=headers, timeout=20)
+            except Exception as e:
+                st.error(f"Submission error: {e}")
+                return
+
+    # ── Handle final response ─────────────────────────────────────────
+    if resp.status_code == 401:
+        st.error("❌  Invalid API key.")
+        return
+    if resp.status_code == 429:
+        st.warning("⏳  Rate limit reached — wait 60 s and retry.")
+        return
+    if resp.status_code == 404:
+        st.info("🔍  URL not found in VirusTotal database even after submission.", icon="🔍")
+        return
+    if resp.status_code != 200:
+        st.error(f"VT API error {resp.status_code}: {resp.text[:200]}")
+        return
+
+    data    = resp.json()
+    attrs   = data["data"]["attributes"]
+    stats   = attrs.get("last_analysis_stats", {})
+    results = attrs.get("last_analysis_results", {})
+
+    malicious  = stats.get("malicious", 0)
+    suspicious = stats.get("suspicious", 0)
+    harmless   = stats.get("harmless", 0) + stats.get("undetected", 0)
+    total      = malicious + suspicious + harmless + stats.get("timeout", 0)
+    pct        = malicious / total * 100 if total else 0
+
+    st.session_state.analysis_count += 1
+
+    # ── Verdict banner ────────────────────────────────────────────────
+    st.divider()
+
+    categories = attrs.get("categories", {})
+    cat_values = list(categories.values()) if categories else []
+    phishing_labels = {"phishing", "malware", "spam", "malicious"}
+    is_phishing = any(c.lower() in phishing_labels for c in cat_values)
+
+    if malicious >= 3 or is_phishing:
+        verdict, card_class, risk_html, risk_label = (
+            "MALICIOUS / PHISHING",
+            "glass-card-red",
+            '<span class="risk-danger">🔴 HIGH RISK — MALICIOUS</span>',
+            "MALICIOUS",
+        )
+    elif malicious >= 1 or suspicious >= 2:
+        verdict, card_class, risk_html, risk_label = (
+            "SUSPICIOUS",
+            "glass-card-yellow",
+            '<span class="risk-warn">🟡 MEDIUM RISK — SUSPICIOUS</span>',
+            "SUSPICIOUS",
+        )
+    else:
+        verdict, card_class, risk_html, risk_label = (
+            "CLEAN",
+            "glass-card",
+            '<span class="risk-safe">🟢 LOW RISK — CLEAN</span>',
+            "CLEAN",
+        )
+
+    icon = "🚨" if risk_label == "MALICIOUS" else ("⚠️" if risk_label == "SUSPICIOUS" else "✅")
+    glow = "#ff4444" if risk_label == "MALICIOUS" else ("#ffcc00" if risk_label == "SUSPICIOUS" else "#00ffcc")
+
+    st.markdown(f"""
+    <div class="{card_class}" style="text-align:center;">
+        <div style="font-size:2.8rem;">{icon}</div>
+        <div style="font-family:Orbitron,monospace; font-size:1.2rem; color:{glow};
+                    text-shadow:0 0 12px {glow}; letter-spacing:0.12rem; margin:0.4rem 0;">
+            {verdict}
+        </div>
+        <div>{risk_html}</div>
+        <div style="font-family:monospace; font-size:0.8rem; color:#8899aa; margin-top:0.5rem;">
+            {malicious}/{total} engines flagged
+        </div>
+    </div>""", unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Threat score gauge ────────────────────────────────────────────
+    bar_color = "#ff4444" if pct > 10 else ("#ffcc00" if pct > 0 else "#00ffcc")
+    score_fig = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=round(pct, 1),
+        number={"suffix": "%", "font": {"size": 26, "color": bar_color}},
+        title={"text": "THREAT SCORE", "font": {"color": "#8899aa", "size": 12,
+                                                 "family": "Orbitron"}},
+        gauge={
+            "axis": {"range": [0, 100], "tickfont": {"color": "#8899aa"}},
+            "bar": {"color": bar_color},
+            "bgcolor": "#020c1b",
+            "bordercolor": "rgba(0,255,204,0.2)",
+            "borderwidth": 1,
+            "steps": [
+                {"range": [0,  10], "color": "#013a20"},
+                {"range": [10, 30], "color": "#3a2800"},
+                {"range": [30,100], "color": "#3a0000"},
+            ],
+        },
+    ))
+    score_fig.update_layout(
+        height=230, margin=dict(l=20, r=20, t=50, b=10),
+        paper_bgcolor="#020817", font_color="#aad4cc",
+    )
+
+    g_col, m_col = st.columns([1, 1])
+    with g_col:
+        st.plotly_chart(score_fig, use_container_width=True, config={"displayModeBar": False})
+    with m_col:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.metric("🚨 Malicious",  malicious)
+        st.metric("⚠️ Suspicious", suspicious)
+        st.metric("✅ Clean",       harmless)
+        st.metric("🔭 Engines",    total)
+
+    # ── Category tags ─────────────────────────────────────────────────
+    if categories:
+        st.divider()
+        st.markdown("**🏷️ Site Categories reported by engines:**")
+        chips = "".join(
+            f'<span class="{"word-chip" if v.lower() in phishing_labels else "word-chip-clean"}">'
+            f'{engine}: {v}</span>'
+            for engine, v in list(categories.items())[:12]
+        )
+        st.markdown(f'<div style="line-height:2.5;">{chips}</div>', unsafe_allow_html=True)
+
+    # ── Flagging engine list ──────────────────────────────────────────
+    flagged = [
+        (engine, info.get("result", "—"), info.get("category", "—"))
+        for engine, info in results.items()
+        if info.get("category") in ("malicious", "suspicious", "phishing")
+    ]
+
+    if flagged:
+        st.divider()
+        st.markdown(f"**🧬 Engine Attribution — {len(flagged)} engine(s) flagged this URL:**")
+        for engine, result, cat in sorted(flagged, key=lambda x: x[2])[:25]:
+            dot = "🔴" if cat == "malicious" else "🟡"
+            border = "#ff4444" if cat == "malicious" else "#ffcc00"
+            text_c = "#ffaaaa" if cat == "malicious" else "#ffe066"
+            st.markdown(
+                f'<div class="threat-row" style="border-color:{border};color:{text_c};">'
+                f'{dot} <b>{engine}</b> — {result}</div>',
+                unsafe_allow_html=True,
+            )
+    else:
+        st.success("✅ No engines flagged this URL as malicious or suspicious.")
+
+    # ── Metadata ──────────────────────────────────────────────────────
+    with st.expander("📦 URL Metadata from VirusTotal"):
+        final_url = attrs.get("url", url)
+        last_seen = attrs.get("last_analysis_date", "—")
+        times_sub = attrs.get("times_submitted", "—")
+        reputation = attrs.get("reputation", "—")
+        st.markdown(f"**Final URL:** `{final_url}`")
+        st.markdown(f"**Reputation Score:** `{reputation}`")
+        st.markdown(f"**Last Analysed:** `{last_seen}`")
+        st.markdown(f"**Times Submitted:** `{times_sub}`")
+
+    # ── Report log ────────────────────────────────────────────────────
+    flagged_names = ", ".join(f"{e} ({r})" for e, r, _ in flagged[:4]) if flagged else "None"
+    _append_report("URL INTEL", (
+        f"URL      : {url}\n"
+        f"Verdict  : {risk_label}\n"
+        f"VT Score : {malicious}/{total} engines flagged ({pct:.1f}%)\n"
+        f"Flagged  : {flagged_names}\n"
+    ))
+
+
 def _render_hash_info():
     with st.expander("ℹ️ About cryptographic hashing"):
         st.markdown("""
@@ -1096,8 +1357,8 @@ def main():
         st.markdown('<div class="sidebar-nav-label">Navigation</div>', unsafe_allow_html=True)
         tool = st.radio(
             "",
-            options=["Neural Hub", "Spam Shield", "Attack Investigation", "Malware Scanner"],
-            captions=["Command Center", "NLP Classifier", "Tactical Analytics", "Hash + VT Scan"],
+            options=["Neural Hub", "Spam Shield", "Attack Investigation", "Malware Scanner", "URL Intel"],
+            captions=["Command Center", "NLP Classifier", "Tactical Analytics", "Hash + VT Scan", "Link Scanner"],
         )
         st.divider()
 
@@ -1121,6 +1382,8 @@ def main():
         render_attack_investigation()
     elif tool == "Malware Scanner":
         render_malware_scanner()
+    elif tool == "URL Intel":
+        render_url_intel()
 
 
 if __name__ == "__main__":
